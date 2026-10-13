@@ -62,10 +62,10 @@
 **NALU Header**（1 字节）：
 
 ```
-┌─┬─────┬─────┬────────┐
-│F│NRI  │TYPE │        │
-└─┴─────┴─────┴────────┘
- 0 1 2 3 4 5 6 7
+┌─┬─────┬─────────────┐
+│F│NRI  │TYPE         │
+└─┴─────┴─────────────┘
+ 0 1 2   3 4 5 6 7
 ```
 
 | 字段           | 含义                |
@@ -649,7 +649,441 @@ Filter: rtcp
 
 ---
 
-## 总结（更新版）
+## 十五、H.264 NALU 完整结构
+
+### 15.1 NALU 字节流格式（Annex B 格式）
+
+```
+┌─────────────┬──────────────────┬──────────────────────────────┐
+│ Start Code  │  NALU Header     │       NALU Payload           │
+│ 3 或 4 字节  │  1 字节           │       (变长)                  │
+└─────────────┴──────────────────┴──────────────────────────────┘
+```
+
+### 15.2 起始码 (Start Code)
+
+两种长度：
+
+- **3 字节**: `0x00 0x00 0x01`
+- **4 字节**: `0x00 0x00 0x00 0x01`
+
+**作用**: 在字节流里定位 NALU 边界，扫描器找 `0x000001` 或 `0x00000001`。
+
+**为什么有两种？**
+
+- MP4 / AVI 等文件用 **3 字节**（更紧凑）
+- Annex B 字节流（实时流 / RTSP）用 **4 字节**（避免和 3D 视频中防竞争字节冲突）
+
+**防竞争字节 (Emulation Prevention Byte)**
+
+H.264 规定 NALU 内部如果出现 `0x00 0x00 0x0X`（X = 0/1/2/3）会插入一个 `0x03` 变成 `0x00 0x00 0x03 0x0X`，防止被误判为起始码。解码时再剥掉这个 `0x03`。
+
+```
+原始数据:       ... 00 00 01 ...  ← 这原本不是起始码
+编码后写入:      ... 00 00 03 01 ...  ← 插入 0x03
+解码器读出:      ... 00 00 01 ...  ← 剥掉 0x03，还原
+```
+
+### 15.3 NALU Header（1 字节 = 8 bit）
+
+```
+ 0 1 2 3 4 5 6 7
++-+-+-+-+-+-+-+-+
+|F|NRI|  TYPE   |
++-+-+-+-+-+-+-+-+
+```
+
+| 字段       | 位数  | 含义                                   |
+| -------- | --- | ------------------------------------ |
+| **F**    | 1   | forbidden_zero_bit，0=正常，1=错误         |
+| **NRI**  | 2   | nal_ref_idc，重要性等级（0=不参考，1~2=低/中，3=高） |
+| **TYPE** | 5   | nal_unit_type（0~31）                  |
+
+**NRI 取值含义**：
+
+| NRI | 含义 | 典型 NALU |
+|-----|------|----------|
+| 0 | 不被其他帧参考 | SEI、AUD、Filler |
+| 1 | 低优先级参考 | 普通 P 帧 |
+| 2 | 中优先级参考 | （保留/少用）|
+| 3 | 高优先级参考 | **IDR、SPS、PPS** |
+
+### 15.4 完整 NALU TYPE 表 (H.264)
+
+| TYPE | 名称 | 类别 | NRI | 说明 |
+|------|------|------|-----|------|
+| 0 | Unspecified | - | - | 未指定 |
+| **1** | Coded slice of a non-IDR picture | VCL | 1~3 | 非 IDR 帧（P/B 帧）|
+| 2~4 | Coded slice data partition A/B/C | VCL | - | 数据分片（已弃用）|
+| **5** | Coded slice of an IDR picture | VCL | 3 | **IDR 关键帧** |
+| 6 | SEI | Non-VCL | 0 | 补充增强信息 |
+| **7** | SPS | Non-VCL | 3 | **序列参数集** |
+| **8** | PPS | Non-VCL | 3 | **图像参数集** |
+| 9 | Access unit delimiter | Non-VCL | 0 | 访问单元分隔符 |
+| 10 | End of sequence | Non-VCL | 0 | 序列结束 |
+| 11 | End of stream | Non-VCL | 0 | 流结束 |
+| 12 | Filler data | Non-VCL | 0 | 填充数据 |
+| 13 | SPS extension | Non-VCL | 3 | SPS 扩展 |
+| 14 | Prefix NAL unit | Non-VCL | 0 | 前缀 NAL 单元 |
+| 15 | Subset SPS | Non-VCL | 3 | 子集 SPS（SVC 用）|
+| 16~18 | Reserved | - | - | 保留 |
+| 19 | Coded slice of an auxiliary coded picture | VCL | 3 | 辅助编码图 |
+| 20 | Coded slice extension | VCL | 3 | 扩展切片（深度、SVAC）|
+| 21~23 | Reserved | - | - | 保留 |
+| 24 | STAP-A | Non-VCL | - | **单时间聚合包 A** |
+| 25 | STAP-B | Non-VCL | - | 单时间聚合包 B |
+| 26 | MTAP16 | Non-VCL | - | 多时间聚合包（16 bit 时间戳）|
+| 27 | MTAP24 | Non-VCL | - | 多时间聚合包（24 bit 时间戳）|
+| **28** | **FU-A** | Non-VCL | - | **分片单元 A**（最常用）|
+| 29 | FU-B | Non-VCL | - | 分片单元 B（罕见）|
+| 30~31 | Unspecified | - | - | 未指定 |
+
+### 15.5 常见 NALU 的字节示例
+
+```
+SPS: 00 00 00 01 67 42 C0 1E ...
+                ↑
+             NALU Header = 0x67 = 0110 0111
+             F=0, NRI=3, TYPE=7 (SPS)
+             之后的 0x42 = profile_idc=66 (Baseline)
+                  0xC0 = constraint_set flags + level
+                  ...
+
+PPS: 00 00 00 01 68 CE 38 80 ...
+                ↑
+             0x68 = 0110 1000
+             F=0, NRI=3, TYPE=8 (PPS)
+
+IDR: 00 00 00 01 65 88 80 40 ...
+                ↑
+             0x65 = 0110 0101
+             F=0, NRI=3, TYPE=5 (IDR)
+
+P帧: 00 00 00 01 41 9A 24 6C ...
+                ↑
+             0x41 = 0100 0001
+             F=0, NRI=1, TYPE=1 (non-IDR)
+```
+
+**快速记忆**（看第一个字节即可识别）：
+
+| NALU 第一个字节 | 类型            |
+| ---------- | ------------- |
+| `0x67`     | SPS           |
+| `0x68`     | PPS           |
+| `0x65`     | IDR 关键帧       |
+| `0x61`     | non-IDR（参考帧）  |
+| `0x41`     | non-IDR（非参考帧） |
+| `0x06`     | SEI           |
+
+### 15.6 NALU 在 MP4 文件中的不同（length-prefixed 格式）
+
+MP4 文件**不**用起始码，而是每个 NALU 前加 **4 字节长度字段**：
+
+```
+┌──────────────┬──────────────────┬────────────────────┐
+│ NALU Length  │  NALU Header     │  NALU Payload      │
+│  4 字节       │  1 字节           │  (变长)             │
+│  (大端)       │                  │                    │
+└──────────────┴──────────────────┴────────────────────┘
+```
+
+这是因为 MP4 是 ISO 标准（ISOBMFF），用 length-prefixed 格式更方便按 size 索引（`stss` / `stts` 表直接存偏移和长度）。
+
+### 15.7 SODB → RBSP → NALU 三层关系
+
+```
+SODB  ──加 trailing bits──▶  RBSP  ──加 NALU Header──▶  NALU
+   (String of Data Bits)        (Raw Byte Sequence        (加 StartCode
+                                  Payload)                 后是 Annex B 字节流)
+```
+
+- **SODB**: 编码器输出的原始比特流（任意 bit 长度）
+- **RBSP**: SODB 加上末尾的 `1` 标志和 `0` 对齐位，按字节对齐
+- **NALU**: RBSP 加上 1 字节的 NALU Header
+
+> **为什么需要这层？** 因为 SODB 末尾可能不是字节对齐，编码器按比特编码，但传输/解析按字节，需要 RBSP 做对齐。
+
+---
+
+## 十六、H.265 NALU 完整结构
+
+### 16.1 NALU 字节流格式
+
+H.265 整体字节流格式和 H.264 相同（Annex B 都用起始码），但 NALU Header 从 1 字节变 2 字节：
+
+```
+┌─────────────┬─────────────────────────┬──────────────────┐
+│ Start Code  │  NALU Header (2 字节)    │  NALU Payload    │
+│ 3 或 4 字节  │                         │  (变长)           │
+└─────────────┴─────────────────────────┴──────────────────┘
+```
+
+### 16.2 NALU Header（2 字节 = 16 bit）
+
+```
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|F|   Type    |   LayerId |TID  |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+| 字段 | 位数 | 含义 |
+|------|------|------|
+| **F** | 1 | forbidden_zero_bit |
+| **Type** | 6 | nal_unit_type（0~63）|
+| **LayerId** | 6 | nuh_layer_id，分层编码时表示层 ID（单层 = 0，SVC/SHVC 时 > 0）|
+| **TID** | 3 | nuh_temporal_id_plus1，时间子层 ID + 1（基础层 = 1）|
+
+> **Type 6 位** vs H.264 5 位：因为 H.265 类型更多（VCL/Non-VCL 分类、更多关键帧类型）。
+> **LayerId + TID** 是 H.264 没有的字段，为**可伸缩视频编码（SVC / SHVC / LVC）**预留。
+
+### 16.3 完整 NALU TYPE 表 (H.265/HEVC)
+
+#### VCL NAL Units (Type 0~31)
+
+| Type | 名称 | 简称说明 |
+|------|------|---------|
+| 0 | TRAIL_N | 尾随非参考图 |
+| 1 | TRAIL_R | 尾随参考图（P 帧）|
+| 2 | TSA_N | 时间子层访问，非参考 |
+| 3 | TSA_R | 时间子层访问，参考 |
+| 4 | STSA_N | 步进时间子层访问，非参考 |
+| 5 | STSA_R | 步进时间子层访问，参考 |
+| 6 | RADL_N | 随机访问可导，非参考 |
+| 7 | RADL_R | 随机访问可导，参考 |
+| 8 | RASL_N | 随机访问跳跃，非参考 |
+| 9 | RASL_R | 随机访问跳跃，参考 |
+| 16 | BLA_W_LP | 断链访问，LP |
+| 17 | BLA_W_RADL | 断链访问，RADL |
+| 18 | BLA_N_LP | 断链访问，NL |
+| **19** | **IDR_W_RADL** | **IDR 帧，RADL**（最常见的 IDR）|
+| 20 | IDR_N_LP | IDR 帧，NL |
+| **21** | **CRA_NUT** | **干净随机访问**（替代 IDR 的关键帧）|
+
+#### Non-VCL NAL Units (Type 32~63)
+
+| Type | 名称 | 说明 |
+|------|------|------|
+| **32** | **VPS** | **视频参数集**（H.264 没有）|
+| **33** | **SPS** | 序列参数集 |
+| **34** | **PPS** | 图像参数集 |
+| 35 | AUD | 访问单元分隔符 |
+| 36 | EOS | 序列结束 |
+| 37 | EOB | 比特流结束 |
+| 38 | FILLER | 填充数据 |
+| 39 | PREFIX_SEI | 前缀 SEI |
+| 40 | SUFFIX_SEI | 后缀 SEI |
+| 41~47 | Reserved | 保留 |
+| 48 | UNSPEC48 | 未指定 |
+| 49 | UNSPEC49 | 未指定（H.264 FU-A 等价物常用）|
+| 50~63 | Unspecified | 未指定 |
+
+### 16.4 VCL NAL 命名规则
+
+H.265 VCL NAL 名称看起来复杂，但**每个名称由 4 段组成**：
+
+```
+TRAIL_R / IDR_W_RADL / CRA_NUT
+   │       │    │      │
+   │       │    │      └─ (CRA 才有) NUT = NAL Unit Type
+   │       │    └──────── leading_pictures 类型 (RADL/RASL/N)
+   │       └───────────── 是否含 leading (W/N)
+   └────────────────────── 类型缩写
+```
+
+**核心缩写含义**：
+
+| 缩写 | 全称 | 含义 |
+|------|------|------|
+| TRAIL | Trail | 尾随（普通 P/B 帧的统称）|
+| IDR | Instantaneous Decoding Refresh | 立即解码刷新 |
+| BLA | Broken Link Access | 断链访问（从被截断的流恢复）|
+| CRA | Clean Random Access | 干净随机访问（IDR 替代）|
+| RADL | Random Access Decodable Leading | 随机访问可导的 leading picture |
+| RASL | Random Access Skipped Leading | 随机访问跳跃的 leading picture |
+| R | Reference | 此帧是参考帧 |
+| N | Non-reference | 此帧非参考 |
+| W | With | 含 leading pictures |
+| LP / NL | Leading Pictures / No Leading | leading picture 类型 |
+
+> **简化记忆**: H.265 的"关键帧"对应三种类型——`IDR_W_RADL` (19)、`IDR_N_LP` (20)、`CRA_NUT` (21)，都是可以独立解码的"随机访问点"。
+
+### 16.5 常见 NALU 字节示例
+
+```
+VPS: 00 00 00 01 40 01 ...
+                ↑ ↑
+                │ └── 第二个字节 0x01 = LayerId=0, TID=1
+                └──── 第一个字节 0x40 = 0100 0000
+                       F=0, Type=32 (VPS)
+
+SPS: 00 00 00 01 42 01 ...
+                ↑ ↑
+                │ 0x01 = LayerId=0, TID=1
+                └── 0x42 = 0100 0010
+                       F=0, Type=33 (SPS)
+
+PPS: 00 00 00 01 44 01 ...
+                ↑ ↑
+                │ 0x01 = LayerId=0, TID=1
+                └── 0x44 = 0100 0100
+                       F=0, Type=34 (PPS)
+
+IDR: 00 00 00 01 26 01 ...
+                ↑ ↑
+                │ 0x01 = LayerId=0, TID=1
+                └── 0x26 = 0010 0110
+                       F=0, Type=19 (IDR_W_RADL)
+
+CRA: 00 00 00 01 2A 01 ...
+                ↑ ↑
+                │ 0x01 = LayerId=0, TID=1
+                └── 0x2A = 0010 1010
+                       F=0, Type=21 (CRA_NUT)
+
+P帧: 00 00 00 01 02 01 ...
+                ↑ ↑
+                │ 0x01 = LayerId=0, TID=1
+                └── 0x02 = 0000 0010
+                       F=0, Type=1 (TRAIL_R)
+```
+
+**快速记忆**（第一个字节 + 第二个字节的常见组合）：
+
+| 第一字节 | 第二字节 | 类型 |
+|---------|---------|------|
+| `0x40` | `0x01` | VPS |
+| `0x42` | `0x01` | SPS |
+| `0x44` | `0x01` | PPS |
+| `0x26` | `0x01` | IDR_W_RADL |
+| `0x2A` | `0x01` | CRA_NUT |
+| `0x02` | `0x01` | TRAIL_R (P 帧) |
+| `0x00` | `0x01` | TRAIL_N (B 帧，非参考) |
+
+> 第二个字节 `0x01` 几乎是常态（LayerId=0, TID=1，单层基础视频）。
+
+### 16.6 码流中的相对位置示例
+
+一个典型的 H.265 实时流顺序：
+
+```
+VPS → SPS → PPS → SEI(prefix) → IDR 关键帧 → P 帧 → P 帧 → P 帧 → ... → IDR 关键帧 → ...
+                                            ↑                          ↑
+                                          GOP 起始                    下一个 GOP 起始
+```
+
+**一个 GOP (Group of Pictures) 内部结构**：
+
+```
+GOP start
+  ├─ IDR 关键帧 (type 19)        ← 必须有 SPS/PPS/VPS 在它之前
+  ├─ TRAIL_R P 帧 (type 1)       ← 参考帧
+  ├─ TRAIL_R P 帧 (type 1)
+  ├─ TRAIL_N B 帧 (type 0)       ← 非参考帧（可丢）
+  └─ ...
+GOP end
+```
+
+---
+
+## 十七、H.264 vs H.265 NALU 对比
+
+### 17.1 核心差异总览
+
+| 维度 | H.264 | H.265 |
+|------|-------|-------|
+| **NALU Header 长度** | 1 字节 | 2 字节 |
+| **Header 字段** | F(1) + NRI(2) + TYPE(5) | F(1) + Type(6) + LayerId(6) + TID(3) |
+| **TYPE 位数** | 5 位（最多 32 种）| 6 位（最多 64 种）|
+| **是否有 VPS** | ❌ | ✅ 多了 **VPS**（视频参数集）|
+| **关键帧类型** | IDR (TYPE=5) | IDR_W_RADL/IDR_N_LP/CRA_NUT (TYPE=19/20/21) |
+| **参数集总数** | SPS + PPS | **VPS + SPS + PPS** |
+| **NALU 类型总数** | 32 个 | 64 个 |
+| **VCL/Non-VCL 区分** | 隐式 | **显式**（Type < 32 是 VCL）|
+| **起始码** | `0x000001` / `0x00000001` | 同 H.264 |
+| **防竞争字节** | 有（0x03 插入）| 同 H.264 |
+| **字节序** | 大端 | 大端 |
+| **FU-A 类型号** | 28 | 49 |
+| **STAP 类型号** | 24/25/26/27 | 48 |
+
+### 17.2 关键差异的影响
+
+**1. H.265 多出 VPS**
+
+- 视频层 / 编码层 / 子层信息都在 VPS
+- 不发 VPS 就解不出 H.265
+- RTSP SDP 里 `sprop-vps=...` 必需，且**必须按 VPS → SPS → PPS 顺序传**
+
+**2. H.265 NALU 头 2 字节**
+
+- 每个 NALU 多 1 字节开销（相比几十 KB 视频数据可忽略）
+- 多出 LayerId 字段，为未来**可伸缩视频编码（SVC/SHVC）**预留
+
+**3. H.265 关键帧的"复杂分类"**
+
+- `IDR_W_RADL`: 干净 IDR，之前的参考帧全清空
+- `IDR_N_LP`: 不带 leading pictures 的 IDR
+- `CRA_NUT`: 类似 IDR 但保留 leading pictures（更高效的随机访问）
+- `BLA_*`: 断链访问，从被截断的流恢复
+
+**4. H.265 VCL/Non-VCL 显式区分**
+
+- 便于网络层做差异化 QoS（保护 Non-VCL，因为它包含了解码必需的元数据）
+- 路由器 / 网关可以优先转发 Non-VCL 包
+
+**5. H.265 参数集顺序**
+
+```
+H.264 解码启动:    SPS → PPS → IDR   (2 个参数集)
+H.265 解码启动:    VPS → SPS → PPS → IDR   (3 个参数集)
+```
+
+### 17.3 代码视角：用 FFmpeg 解析 NALU
+
+**H.264**：
+```c
+// 字节流: ... 00 00 00 01 67 42 C0 1E ...
+// 跳过起始码, 读 1 字节: 0x67 = 0110 0111
+uint8_t byte = 0x67;
+int F = (byte >> 7) & 0x1;        // 0
+int NRI = (byte >> 5) & 0x3;      // 3
+int TYPE = byte & 0x1F;           // 7 → SPS
+```
+
+**H.265**：
+```c
+// 字节流: ... 00 00 00 01 40 01 0C 01 ...
+// 跳过起始码, 读 2 字节: 0x40 0x01
+uint8_t b1 = 0x40, b2 = 0x01;
+int F = (b1 >> 7) & 0x1;          // 0
+int Type = (b1 >> 1) & 0x3F;      // 32 → VPS
+int LayerId = ((b1 & 0x1) << 5) | ((b2 >> 3) & 0x1F);  // 0
+int TID = b2 & 0x7;               // 1 → temporal_id=0
+```
+
+### 17.4 实际抓包看 NALU
+
+Wireshark 抓 RTSP/H.264 流，过滤：
+
+```
+rtp && !rtcp
+```
+
+随便挑一个 RTP 包，右键 **Decode As... → RTP** → 看 payload 第一个字节：
+
+```
+0x67 → SPS
+0x68 → PPS
+0x65 → IDR 帧
+0x41 → P 帧
+```
+
+H.265 同理看前 2 字节。
+
+---
+
+## 总结（更新版 v2）
 
 | 你想问的 | 答案 |
 |---------|------|
@@ -665,3 +1099,10 @@ Filter: rtcp
 | 丢包了怎么办？ | 接收方发 RTCP NACK，要求重传；或发 PLI 请求关键帧 |
 | FU-A 和 STAP-A 区别？ | FU-A 是"切一个大包"，STAP-A 是"合并几个小包" |
 | packetization-mode 1 啥意思？ | H.264 SDP 字段，允许 FU-A 分片（最常用） |
+| H.264 NALU 头几字节？ | 1 字节，结构为 F(1) + NRI(2) + TYPE(5) |
+| H.265 NALU 头几字节？ | 2 字节，结构为 F(1) + Type(6) + LayerId(6) + TID(3) |
+| H.264 IDR 头字节是？ | `0x65`（TYPE=5, NRI=3）|
+| H.265 IDR 头字节是？ | `0x26 0x01`（TYPE=19, LayerId=0, TID=1）|
+| MP4 里 NALU 怎么组织？ | 用 4 字节 length-prefix，不用起始码 |
+| 防竞争字节 0x03 是什么？ | H.264/H.265 NALU 内防止起始码误判的字节 |
+| SODB / RBSP / NALU 关系？ | SODB + trailing bits = RBSP；RBSP + header = NALU |
