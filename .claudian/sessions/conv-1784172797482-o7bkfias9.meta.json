@@ -4,8 +4,8 @@
   "title": "限定讨论范围为C++11和C++17标准",
   "titleGenerationStatus": "success",
   "createdAt": 1784172797498,
-  "updatedAt": 1791513484399,
-  "lastResponseAt": 1791513484399,
+  "updatedAt": 1794880338708,
+  "lastResponseAt": 1794880338708,
   "sessionId": "1d33eeb5-37ae-4494-8e39-4389cbd835af",
   "selectedModel": "claude-fable-5",
   "providerState": {
@@ -13,12 +13,12 @@
   },
   "usage": {
     "model": "claude-fable-5",
-    "inputTokens": 35,
+    "inputTokens": 333,
     "cacheCreationInputTokens": 0,
-    "cacheReadInputTokens": 66338,
+    "cacheReadInputTokens": 128768,
     "contextWindow": 200000,
     "contextWindowIsAuthoritative": true,
-    "contextTokens": 66373,
-    "percentage": 33
+    "contextTokens": 129101,
+    "percentage": 65
   }
 }

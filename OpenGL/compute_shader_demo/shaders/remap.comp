@@ -1,0 +1,78 @@
+#version 430 core
+// ============================================================
+// 双线性重映射 (remap)   (Compute Shader)
+//
+// 输入:
+//   uSrc : RGBA8 源图 (尺寸 uSize)
+//   uMap : RG32F 映射表, 每像素存 (srcX, srcY)
+//          语义是「目标像素 → 源坐标」, 即对每个目标点预先算好该去哪采样
+// 输出:
+//   uDst : RGBA8 image, 由 imageStore 写入
+//
+// ★ 注意: texelFetch 不做任何过滤, 所以双线性插值必须手写。
+//   不能直接用 texture() 采样, 否则采样器的过滤设置会影响结果,
+//   且边界行为难以精确控制 (无法做到与 OpenCV 逐位一致)。
+// ============================================================
+
+// 每个 work group 16x16 = 256 个线程
+// 注意: 多个 qualifier 要写在同一个 layout(...) 里, 写成嵌套会报语法错误。
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// -------- 输入输出资源 --------
+// binding 必须与 main.cpp 里 glBindTexture / glBindImageTexture 的 unit 号对应。
+layout(binding = 0) uniform sampler2D uSrc;              // 源图
+layout(binding = 1) uniform sampler2D uMap;              // 映射表
+// rgba8 格式限定符, 必须与 glBindImageTexture 的 GL_RGBA8 参数一致
+layout(binding = 2, rgba8) uniform image2D uDst;         // 输出
+
+// 图像尺寸 (源图和输出图同尺寸)
+uniform ivec2 uSize;
+
+// ============================================================
+// 双线性插值采样
+//   tex  : 源纹理
+//   p    : 浮点坐标 (可以越界, 内部会钳边)
+//   size : 纹理尺寸
+// 返回: 插值后的颜色
+// ============================================================
+vec4 fetchBilinear(sampler2D tex, vec2 p, ivec2 size) {
+    // 越界 → 钳边 (把坐标限制在 [0, size-1] 区间内)
+    // 这个行为约等于 OpenCV 的 BORDER_REPLICATE (边缘像素向外复制)。
+    // 若要 BORDER_CONSTANT (越界补 0), 得改成先判断越界再写 0。
+    p = clamp(p, vec2(0.0), vec2(size) - 1.0);
+
+    // 左上角的整数像素
+    ivec2 i0 = ivec2(floor(p));
+    // 右下角的整数像素 (钳边, 防止最后一列/行越界)
+    ivec2 i1 = min(i0 + 1, size - 1);
+    // 小数部分 = 插值权重 (0~1)
+    vec2  f  = fract(p);
+
+    // 取四个角的颜色 (RGBA 四个通道一起取)
+    vec4 c00 = texelFetch(tex, ivec2(i0.x, i0.y), 0);
+    vec4 c10 = texelFetch(tex, ivec2(i1.x, i0.y), 0);
+    vec4 c01 = texelFetch(tex, ivec2(i0.x, i1.y), 0);
+    vec4 c11 = texelFetch(tex, i1, 0);
+
+    // 双线性插值: 先按 x 方向插 (f.x), 再按 y 方向插 (f.y)
+    // mix(a, b, t) = a + (b - a) * t
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// ============================================================
+// 主函数: 每个线程负责一个输出像素
+// ============================================================
+void main() {
+    // 本线程负责的输出像素坐标
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+
+    // 越界保护: 最后一个 work group 会多出线程, 必须直接返回
+    if (p.x >= uSize.x || p.y >= uSize.y) return;
+
+    // 查映射表: 得到这个目标像素该去源图的哪里采样
+    // uMap 是 RG32F, .rg 取前两个通道 (srcX, srcY)
+    vec2 src = texelFetch(uMap, p, 0).rg;
+
+    // 在源图上做双线性插值, 写入输出
+    imageStore(uDst, p, fetchBilinear(uSrc, src, uSize));
+}

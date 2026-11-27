@@ -1,0 +1,150 @@
+#version 430 core
+// ============================================================
+// YUV420P(Planar) -> RGB   (Compute Shader)
+//
+// 输入 (三张单通道纹理, 都是 R8):
+//   texY : W x H      亮度平面
+//   texU : W/2 x H/2  色度 U 平面 (4:2:0 下采样)
+//   texV : W/2 x H/2  色度 V 平面
+// 输出:
+//   outRGB : RGBA8 image, 由 imageStore 写入
+//
+// ★ 关于 GL_R8 的坑:
+//   GL_R8 是「归一化定点」格式, 必须配 sampler2D 采样(返回 [0,1] 浮点),
+//   再 *255.0 还原成 0-255。
+//   usampler2D 只能配 R8UI/R16UI 这类「整数」内部格式, 用在这里会采样失败。
+//
+// ★ 关于 texelFetch:
+//   texelFetch 是「按整数坐标取样, 不做任何过滤」, 也不受纹理采样器的
+//   MIN/MAG filter 影响。这正是我们要的 —— 我们的双线性插值要自己手写,
+//   以便精确控制边界和权重, 对齐到 OpenCV/ffmpeg 的语义。
+// ============================================================
+
+// 每个 work group 的线程数: 16 x 16 = 256 个线程。
+// 必须是局部大小 (local_size), 而不是总大小 (global_size)。
+// 注意: 多个 qualifier 要写在同一个 layout(...) 里, 写成嵌套会报语法错误。
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// -------- 输入输出资源 --------
+// binding 必须与 main.cpp 里 glBindTexture / glBindImageTexture 的 unit 号对应。
+// texY/texU/texV 是 sampler2D, 走「纹理单元」路径 (glActiveTexture + glBindTexture)。
+layout(binding = 0) uniform sampler2D texY;
+layout(binding = 1) uniform sampler2D texU;
+layout(binding = 2) uniform sampler2D texV;
+// rgba8 是格式限定符, 声明 image 的内存格式;
+// 必须与 glBindImageTexture 的 format 参数 (GL_RGBA8) 一致。
+layout(binding = 3, rgba8) uniform image2D outRGB;
+
+// -------- 运行时参数 (由 main.cpp 用 glUniform1i 传入) --------
+// 图像尺寸, 用来做越界判断 (图像尺寸通常不是 local_size 的整数倍)
+uniform int uWidth;
+uniform int uHeight;
+// 0 = limited(16-235 / 16-240), 1 = full(0-255)
+uniform int uFullRange;
+// 0 = BT.601,      1 = BT.709
+uniform int uBT709;
+// 0 = 最近邻,       1 = 双线性色度上采样
+uniform int uBilinearChroma;
+
+// ============================================================
+// 4:2:0 色度上采样
+//   tex    : 色度平面 (U 或 V)
+//   dstPos : 目标像素在亮度图上的坐标 (要采样的位置)
+//   cSize  : 色度平面的尺寸
+// 返回值: 该位置的色度值 (已还原成 0-255 的浮点)
+// ============================================================
+float fetchChroma(sampler2D tex, vec2 dstPos, ivec2 cSize) {
+    // ---- 最近邻 ----
+    if (uBilinearChroma == 0) {
+        // 4:2:0 里 2x2 的 4 个像素共用一组色度, 整除即可定位。
+        // 这样与 OpenCV I420 的最近邻行为一致。
+        ivec2 cp = ivec2(dstPos) / 2;
+        return texelFetch(tex, cp, 0).r * 255.0;   // R8 采样得 [0,1], *255 还原
+    }
+
+    // ---- 双线性 ----
+    // 对齐到色度像素中心。
+    // 推导: 目标像素 (x,y) 的中心在 (x+0.5, y+0.5);
+    //       色度图是亮度图的 1/2 尺寸, 所以映射过去是 (x+0.5)*0.5;
+    //       再减去 0.5 转成「像素索引坐标系」(左下角在 -0.5), 得到采样位置。
+    // 这个 +0.5/-0.5 的处理保证了采样点与色度像素中心对齐, 和 OpenCV/ffmpeg 语义一致。
+    vec2  c  = (dstPos + 0.5) * 0.5 - 0.5;        // 色度平面上的浮点坐标
+    ivec2 c0 = ivec2(floor(c));                    // 左上角(整数)的色度像素
+    vec2  f  = c - vec2(c0);                       // 小数部分 = 插值权重 (0~1)
+    ivec2 c1 = min(c0 + 1, cSize - 1);             // 右下角, 钳边防越界
+    c0 = clamp(c0, ivec2(0), cSize - 1);           // 左上角也要钳边 (c0 可能是 -1)
+
+    // 取四个角的色度值 (每个都是 0-255)
+    float a00 = texelFetch(tex, ivec2(c0.x, c0.y), 0).r * 255.0;
+    float a10 = texelFetch(tex, ivec2(c1.x, c0.y), 0).r * 255.0;
+    float a01 = texelFetch(tex, ivec2(c0.x, c1.y), 0).r * 255.0;
+    float a11 = texelFetch(tex, ivec2(c1.x, c1.y), 0).r * 255.0;
+
+    // 双线性插值: 先按 x 方向插 (f.x), 再按 y 方向插 (f.y)
+    // mix(a, b, t) = a + (b - a) * t
+    return mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y);
+}
+
+// ============================================================
+// 主函数: 每个线程负责一个输出像素
+// ============================================================
+void main() {
+    // 本线程负责的像素坐标。
+    // gl_GlobalInvocationID 是全局唯一的工作项编号 (整个 dispatch 范围)。
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+
+    // 越界保护: 最后一个 work group 通常会多出线程, 必须直接返回,
+    // 否则会写到图像外面 (imageStore 越界是未定义行为)。
+    if (p.x >= uWidth || p.y >= uHeight) return;
+
+    // ---- 取三个分量 ----
+    // 亮度: 1:1, 直接按坐标取
+    float Y = texelFetch(texY, p, 0).r * 255.0;
+    // 色度: 4:2:0 下采样, 需要上采样
+    float U = fetchChroma(texU, vec2(p), textureSize(texU, 0));
+    float V = fetchChroma(texV, vec2(p), textureSize(texV, 0));
+
+    // ---- YUV -> RGB ----
+    vec3 rgb;
+    if (uFullRange == 1) {
+        // ---------- full range (JPEG/full) ----------
+        // Y 直接就是 0-255 的亮度值, 不需要缩放。
+        // 公式: R = Y + 1.402*(V-128) 之类的形式, 系数由 YUV 矩阵展开得到。
+        if (uBT709 == 1) {
+            // BT.709 (高清视频标准)
+            rgb.r = Y + 1.574800 * (V - 128.0);
+            rgb.g = Y - 0.187324 * (U - 128.0) - 0.468124 * (V - 128.0);
+            rgb.b = Y + 1.855600 * (U - 128.0);
+        } else {
+            // BT.601 (标清/传统标准)
+            rgb.r = Y + 1.402000 * (V - 128.0);
+            rgb.g = Y - 0.344136 * (U - 128.0) - 0.714136 * (V - 128.0);
+            rgb.b = Y + 1.772000 * (U - 128.0);
+        }
+    } else {
+        // ---------- limited range (视频默认) ----------
+        // limited range 把亮度限制在 [16,235] (色度在 [16,240]),
+        // 留出上下限给超黑/超白。这里先把它拉伸回 [0,255]:
+        //   y = (Y - 16) * 255/219
+        // 系数 1.164383 = 255/219 ≈ 1.164383
+        float y = 1.164383 * (Y - 16.0);
+        // 注意: 色度不需要缩放 —— U/V 的 128 中点在两种 range 下含义相同。
+        if (uBT709 == 1) {
+            // BT.709
+            rgb.r = y + 1.792741 * (V - 128.0);
+            rgb.g = y - 0.213249 * (U - 128.0) - 0.532909 * (V - 128.0);
+            rgb.b = y + 2.112402 * (U - 128.0);
+        } else {
+            // BT.601
+            rgb.r = y + 1.596027 * (V - 128.0);
+            rgb.g = y - 0.391762 * (U - 128.0) - 0.812968 * (V - 128.0);
+            rgb.b = y + 2.017232 * (U - 128.0);
+        }
+    }
+
+    // ---- 写回结果 ----
+    // clamp 防止超出 [0,255] (极端色度值可能溢出)
+    // 再 /255.0 转成 [0,1] —— 因为 outRGB 是 rgba8 格式, 写入时按 8bit 量化
+    // alpha 固定为 1.0 (不透明)
+    imageStore(outRGB, p, vec4(clamp(rgb, 0.0, 255.0) / 255.0, 1.0));
+}
